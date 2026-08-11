@@ -11,7 +11,7 @@ type Message = {
 type Conversation = {
   id: number;
   title: string;
-  messages: Message[];
+  messages?: Message[];
 };
 
 type Ticket = {
@@ -27,6 +27,8 @@ type DemoState = {
 };
 
 const STORAGE_KEY = "ai-support-assistant:demo-state";
+const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 
 function getDemoResponse(message: string) {
   const normalized = message.toLowerCase();
@@ -83,6 +85,12 @@ export default function Home() {
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
+    if (!DEMO_MODE) {
+      void loadConversations();
+      void loadTickets();
+      return;
+    }
+
     const hydrationTimer = window.setTimeout(() => {
       try {
         const saved = window.localStorage.getItem(STORAGE_KEY);
@@ -102,15 +110,48 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!DEMO_MODE || !ready) return;
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ conversations, tickets }));
   }, [conversations, tickets, ready]);
 
-  function openConversation(id: number) {
+  async function loadConversations() {
+    try {
+      const response = await fetch(`${API_URL}/conversations`);
+      if (!response.ok) throw new Error("Failed to load conversations");
+      setConversations(await response.json() as Conversation[]);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  async function loadTickets() {
+    try {
+      const response = await fetch(`${API_URL}/tickets`);
+      if (!response.ok) throw new Error("Failed to load tickets");
+      setTickets(await response.json() as Ticket[]);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  async function openConversation(id: number) {
+    if (!DEMO_MODE) {
+      try {
+        const response = await fetch(`${API_URL}/conversations/${id}`);
+        if (!response.ok) throw new Error("Failed to load conversation");
+        const conversation = await response.json() as Conversation;
+        setConversationId(conversation.id);
+        setMessages(conversation.messages ?? []);
+      } catch (error) {
+        console.error(error);
+      }
+      return;
+    }
+
     const conversation = conversations.find((item) => item.id === id);
     if (!conversation) return;
     setConversationId(id);
-    setMessages(conversation.messages);
+    setMessages(conversation.messages ?? []);
   }
 
   function newChat() {
@@ -119,7 +160,25 @@ export default function Home() {
     setInput("");
   }
 
-  function updateTicketStatus(ticketId: number, status: Ticket["status"]) {
+  async function updateTicketStatus(ticketId: number, status: Ticket["status"]) {
+    if (!DEMO_MODE) {
+      try {
+        const response = await fetch(`${API_URL}/tickets/${ticketId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status }),
+        });
+        if (!response.ok) throw new Error("Failed to update ticket");
+        const updatedTicket = await response.json() as Ticket;
+        setTickets((previous) => previous.map((ticket) => (
+          ticket.id === ticketId ? updatedTicket : ticket
+        )));
+      } catch (error) {
+        console.error(error);
+      }
+      return;
+    }
+
     setTickets((previous) => previous.map((ticket) => (
       ticket.id === ticketId ? { ...ticket, status } : ticket
     )));
@@ -135,6 +194,41 @@ export default function Home() {
     setMessages(currentMessages);
     setInput("");
     setLoading(true);
+
+    if (!DEMO_MODE) {
+      try {
+        const response = await fetch(`${API_URL}/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text, conversation_id: conversationId }),
+        });
+        if (!response.ok) throw new Error("Failed to communicate with AI");
+        const data = await response.json() as {
+          conversation_id: number;
+          ai_response: string;
+        };
+        setMessages((previous) => [...previous, {
+          id: Date.now() + 1,
+          role: "assistant",
+          content: data.ai_response,
+        }]);
+        if (conversationId === null) {
+          setConversationId(data.conversation_id);
+          await loadConversations();
+        }
+        await loadTickets();
+      } catch (error) {
+        console.error(error);
+        setMessages((previous) => [...previous, {
+          id: Date.now() + 1,
+          role: "assistant",
+          content: "Sorry, I could not connect to the AI support service.",
+        }]);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
 
     await new Promise((resolve) => window.setTimeout(resolve, 650));
 
@@ -206,8 +300,8 @@ export default function Home() {
 
       <section className="chat-section">
         <header className="chat-header">
-          <div><h2>AI Support Assistant</h2><p>Interactive troubleshooting demo</p></div>
-          <div className="status"><span className="status-dot" />Safe demo</div>
+          <div><h2>AI Support Assistant</h2><p>{DEMO_MODE ? "Interactive troubleshooting demo" : "Intelligent technical support"}</p></div>
+          <div className="status"><span className="status-dot" />{DEMO_MODE ? "Safe demo" : "AI online"}</div>
         </header>
 
         <div className="messages" aria-live="polite">
@@ -215,7 +309,9 @@ export default function Home() {
             <div className="welcome">
               <div className="welcome-icon">AI</div>
               <h2>How can I help you today?</h2>
-              <p>Try a common IT problem. This public demo uses guided responses and never sends your message to an AI service.</p>
+              <p>{DEMO_MODE
+                ? "Try a common IT problem. This public demo uses guided responses and never sends your message to an AI service."
+                : "Describe your computer, network, software, or other IT problem."}</p>
               <div className="examples">
                 <button onClick={() => setInput("My WiFi is not working.")}>WiFi is not working</button>
                 <button onClick={() => setInput("My computer turns on but the screen is black.")}>Screen is black</button>
@@ -263,20 +359,24 @@ export default function Home() {
               {loading ? "Thinking..." : "Send"}
             </button>
           </form>
-          <p className="input-note">Safe demo mode. Messages stay in this browser and use no paid API.</p>
+          <p className="input-note">{DEMO_MODE
+            ? "Safe demo mode. Messages stay in this browser and use no paid API."
+            : "AI can make mistakes. Verify important technical or safety information."}</p>
         </div>
       </section>
 
       <aside className="tickets-panel">
         <div className="tickets-header">
           <div><h2>Support Tickets</h2><p>{tickets.length} total</p></div>
-          <button className="refresh-button" onClick={() => window.location.reload()} title="Reload saved demo data">↻</button>
+          <button className="refresh-button" onClick={() => DEMO_MODE ? window.location.reload() : void loadTickets()} title="Refresh tickets">↻</button>
         </div>
         <div className="ticket-list">
           {tickets.length === 0 && (
             <div className="empty-tickets">
               <div className="empty-ticket-icon" aria-hidden="true">#</div>
-              <p>Ask for a technician or report a safety issue to create a ticket.</p>
+              <p>{DEMO_MODE
+                ? "Ask for a technician or report a safety issue to create a ticket."
+                : "No support tickets yet."}</p>
             </div>
           )}
           {tickets.map((ticket) => (
